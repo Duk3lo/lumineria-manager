@@ -2,7 +2,7 @@ import { listen } from './core/tauri.js';
 import { initTabs } from './ui/tabs.js';
 import { initConnection, restoreLastConnection } from './features/connection.js';
 import { initCreator } from './features/creator.js';
-import { initServerDetail, currentServerId, appendPackwizLog, renderPackwizMods } from './ui/serverDetail.js';
+import { initServerDetail, currentServerId, appendPackwizLog, renderPackwizMods, renderFileContent } from './ui/serverDetail.js';
 import { appendLine } from './features/logs.js';
 import { renderServers, updateStatus } from './ui/serverList.js';
 import { invoke_ws_action, listPackwizMods } from './features/actions.js';
@@ -48,6 +48,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             if (data.id === currentServerId) {
                 appendLine(data.response);
             }
+        } else if (data.type === "packwiz_files_list") {
+            if (data.id === currentServerId && window.renderPackwizTree) {
+                window.renderPackwizTree(data.files);
+            }
+        } else if (data.type === "file_content") {
+            renderFileContent(data);
         }
     });
 
