@@ -12,23 +12,31 @@ const PAPER_API_BASE: &str = "https://fill.papermc.io/v3/projects";
 const UA: &str = "LumineriaManager/2.0 (contacto: admin@lumineria.local)";
 
 pub async fn download_file(
-    client: &reqwest::Client,
     url: &str,
     dest: &Path,
     server_id: &str,
     step_name: &str,
     tx: &mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<()> {
-    const MAX_RETRIES: u32 = 3;
+    const MAX_RETRIES: u32 = 5;
     let mut last_err: Option<anyhow::Error> = None;
 
     for attempt in 1..=MAX_RETRIES {
-        match try_download_once(client, url, dest, server_id, step_name, tx).await {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(120))
+            .local_address("0.0.0.0".parse::<std::net::IpAddr>().ok())
+            .build()
+            .context("no pude construir el cliente HTTP")?;
+
+        match try_download_once(&client, url, dest, server_id, step_name, tx).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let _ = tx.send(ServerEvent::PackwizLog {
                     id: server_id.to_string(),
-                    line: format!("⚠️ Intento {attempt}/{MAX_RETRIES} falló descargando {url}: {e}"),
+                    line: format!(
+                        "⚠️ Intento {attempt}/{MAX_RETRIES} falló descargando {url}: {e}"
+                    ),
                 });
                 last_err = Some(e);
                 if attempt < MAX_RETRIES {
@@ -40,9 +48,11 @@ pub async fn download_file(
 
     let e = last_err.unwrap();
     let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
-    bail!("No pude descargar {url} tras {MAX_RETRIES} intentos. Causa: {}", chain.join(" → "));
+    bail!(
+        "No pude descargar {url} tras {MAX_RETRIES} intentos. Causa: {}",
+        chain.join(" → ")
+    );
 }
-
 
 async fn try_download_once(
     client: &reqwest::Client,
@@ -124,7 +134,6 @@ pub async fn install_fabric(
     let installer_path = dest_dir.join("fabric-installer.jar");
 
     download_file(
-        client,
         &installer_url,
         &installer_path,
         server_id,
@@ -140,6 +149,7 @@ pub async fn install_fabric(
     });
 
     let vol_data = format!("{}:/data:Z", dest_dir.display());
+    let xmx = format!("-Xmx{max_ram}");
 
     let mut child = Command::new("podman")
         .args([
@@ -154,6 +164,7 @@ pub async fn install_fabric(
             "/data",
             image,
             "java",
+            &xmx,
             "-jar",
             "fabric-installer.jar",
             "server",
@@ -186,7 +197,6 @@ pub async fn install_fabric(
 }
 
 pub async fn install_mod_installer(
-    client: &reqwest::Client,
     url: &str,
     installer_name: &str,
     dest_dir: &Path,
@@ -198,7 +208,6 @@ pub async fn install_mod_installer(
 ) -> Result<()> {
     let installer_path = dest_dir.join(installer_name);
     download_file(
-        client,
         url,
         &installer_path,
         server_id,
@@ -214,44 +223,81 @@ pub async fn install_mod_installer(
     });
 
     let vol_data = format!("{}:/data:Z", dest_dir.display());
+    let xmx = format!("-Xmx{max_ram}");
 
-    let output = Command::new("podman")
-        .args([
-            "run",
-            "--rm",
-            "--network",
-            "host",
-            "--userns=keep-id",
-            "-v",
-            &vol_data,
-            "-w",
-            "/data",
-            image,
-            "java",
-            "-jar",
-            installer_name,
-            "--installServer",
-        ])
-        .output()
-        .await?;
+    const MAX_RETRIES: u32 = 3;
+    let mut last_joined = String::new();
+    let mut last_code: Option<i32> = None;
+    let mut success = false;
 
-    let joined: String = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .chain(String::from_utf8_lossy(&output.stderr).lines())
-        .filter(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !joined.is_empty() {
-        let _ = tx.send(ServerEvent::PackwizLog {
-            id: server_id.to_string(),
-            line: joined,
-        });
+    for attempt in 1..=MAX_RETRIES {
+        if attempt > 1 {
+            let _ = tx.send(ServerEvent::PackwizLog {
+                id: server_id.to_string(),
+                line: format!(
+                    "🔁 Reintentando instalación del cargador (intento {attempt}/{MAX_RETRIES})..."
+                ),
+            });
+        }
+
+        let output = Command::new("podman")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                "host",
+                "--userns=keep-id",
+                "-v",
+                &vol_data,
+                "-w",
+                "/data",
+                image,
+                "java",
+                "-Djava.net.preferIPv4Stack=true", // 👈 evita el intento fallido a IPv6
+                &xmx,
+                "-jar",
+                installer_name,
+                "--installServer",
+            ])
+            .output()
+            .await?;
+
+        let joined: String = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .chain(String::from_utf8_lossy(&output.stderr).lines())
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if output.status.success() {
+            if !joined.is_empty() {
+                let _ = tx.send(ServerEvent::PackwizLog {
+                    id: server_id.to_string(),
+                    line: joined,
+                });
+            }
+            success = true;
+            break;
+        }
+
+        last_joined = joined;
+        last_code = output.status.code();
+
+        if attempt < MAX_RETRIES {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
     }
 
-    if !output.status.success() {
+    if !success {
+        if !last_joined.is_empty() {
+            let _ = tx.send(ServerEvent::PackwizLog {
+                id: server_id.to_string(),
+                line: last_joined,
+            });
+        }
         bail!(
-            "Fallo en la instalación del cargador de mods (código {:?}). Mirá el log de arriba.",
-            output.status.code()
+            "Fallo en la instalación del cargador de mods tras {MAX_RETRIES} intentos (código {:?}). Mirá el log de arriba.",
+            last_code
         );
     }
 
@@ -473,7 +519,6 @@ pub async fn install_papermc(
 
     let output_path = dest_dir.join(&jar_name);
     download_file(
-        client,
         download_url,
         &output_path,
         server_id,
@@ -490,10 +535,14 @@ pub async fn latest_velocity_version(client: &reqwest::Client) -> Result<String>
     let url = format!("{}/velocity", PAPER_API_BASE);
     let response = client.get(&url).header("User-Agent", UA).send().await?;
     if !response.status().is_success() {
-        bail!("HTTP {} al consultar versiones de Velocity", response.status());
+        bail!(
+            "HTTP {} al consultar versiones de Velocity",
+            response.status()
+        );
     }
     let json: Value = response.json().await?;
-    let versions_obj = json["versions"].as_object()
+    let versions_obj = json["versions"]
+        .as_object()
         .ok_or_else(|| anyhow::anyhow!("Formato inesperado: falta 'versions'"))?;
 
     let mut candidates: Vec<String> = versions_obj
@@ -507,19 +556,38 @@ pub async fn latest_velocity_version(client: &reqwest::Client) -> Result<String>
 
     for version in candidates.into_iter().rev() {
         let builds_url = format!("{}/velocity/versions/{}/builds", PAPER_API_BASE, version);
-        let Ok(res) = client.get(&builds_url).header("User-Agent", UA).send().await else { continue };
-        if !res.status().is_success() { continue; }
-        let Ok(builds): Result<Value, _> = res.json().await else { continue };
-        let has_good_build = builds.as_array().map(|arr| {
-            arr.iter().any(|b| matches!(b["channel"].as_str(), Some("STABLE") | Some("RECOMMENDED")))
-        }).unwrap_or(false);
-        if has_good_build { return Ok(version); }
+        let Ok(res) = client
+            .get(&builds_url)
+            .header("User-Agent", UA)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        let Ok(builds): Result<Value, _> = res.json().await else {
+            continue;
+        };
+        let has_good_build = builds
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .any(|b| matches!(b["channel"].as_str(), Some("STABLE") | Some("RECOMMENDED")))
+            })
+            .unwrap_or(false);
+        if has_good_build {
+            return Ok(version);
+        }
     }
     bail!("No encontré ninguna versión de Velocity con build estable disponible")
 }
 
 fn version_sort_key(v: &str) -> Vec<u32> {
-    v.split('-').next().unwrap_or(v)
+    v.split('-')
+        .next()
+        .unwrap_or(v)
         .split('.')
         .map(|p| p.parse::<u32>().unwrap_or(0))
         .collect()

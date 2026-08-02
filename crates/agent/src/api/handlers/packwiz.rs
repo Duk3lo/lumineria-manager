@@ -41,13 +41,15 @@ pub(crate) async fn ensure_packwiz_initialized(
                 .to_string();
         }
     }
-    let loader = match server_type.as_str() {
-        "paper" => "paper",
-        "velocity" => "velocity",
-        "folia" => "paper",
-        other => other,
+
+    let (loader, packwiz_mc_version): (&str, String) = match server_type.as_str() {
+        "paper" => ("paper", mc_version.clone()),
+        "velocity" => ("none", "1.21.1".to_string()),
+        "folia" => ("paper", mc_version.clone()),
+        other => (other, mc_version.clone()),
     };
-    let status = tokio::process::Command::new(packwiz_bin)
+
+    let output = tokio::process::Command::new(packwiz_bin)
         .args([
             "init",
             "--name",
@@ -55,16 +57,24 @@ pub(crate) async fn ensure_packwiz_initialized(
             "--author",
             "Lumineria",
             "--mc-version",
-            &mc_version,
+            &packwiz_mc_version,
             "--modloader",
             loader,
             "-y",
         ])
         .current_dir(pack_dir)
-        .status()
+        .output()
         .await?;
-    if !status.success() {
-        anyhow::bail!("No pude inicializar packwiz para '{}'", id);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        anyhow::bail!("No pude inicializar packwiz para '{}': {}", id, detail);
     }
     Ok(())
 }
@@ -80,8 +90,8 @@ pub(crate) async fn add_mod(
     tokio::spawn(async move {
         let dest_dir = root_clone.join(&id);
         let pack_dir = dest_dir.join("packwiz");
-        let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-            .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+
+        let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
 
         if let Err(e) =
             ensure_packwiz_initialized(&dest_dir, &pack_dir, &packwiz_bin, &id, &tx_clone).await
@@ -107,6 +117,7 @@ pub(crate) async fn add_mod(
             .arg(source)
             .arg("add")
             .arg(&query)
+            .arg("-y")
             .current_dir(&pack_dir)
             .output()
             .await;
@@ -152,8 +163,7 @@ pub(crate) async fn remove_mod(
     let root_clone = state.root.clone();
     tokio::spawn(async move {
         let dest_dir = root_clone.join(&id).join("packwiz");
-        let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-            .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+        let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
 
         let _ = tx_clone.send(ServerEvent::PackwizLog {
             id: id.clone(),
@@ -210,14 +220,16 @@ pub(crate) async fn upload_mod(
     let root_clone = state.root.clone();
     tokio::spawn(async move {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let filename_lower = filename.to_lowercase();
         if filename.is_empty()
             || filename.contains('/')
             || filename.contains('\\')
             || filename.contains("..")
+            || matches!(filename_lower.as_str(), "pack.toml" | "index.toml")
         {
             let _ = tx_clone.send(ServerEvent::PackwizLog {
                 id: id.clone(),
-                line: format!("❌ Nombre de archivo inválido: '{}'", filename),
+                line: format!("❌ Nombre de archivo inválido o reservado: '{}'", filename),
             });
             return;
         }
@@ -265,8 +277,7 @@ pub(crate) async fn upload_mod(
                 }
 
                 if scope == protocol::FileScope::Packwiz {
-                    let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-                        .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+                    let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
                     let relative_file_path = if is_root {
                         filename.clone()
                     } else {
@@ -284,6 +295,13 @@ pub(crate) async fn upload_mod(
                             let _ = tx_clone.send(ServerEvent::PackwizLog {
                                 id: id.clone(),
                                 line: log_out.to_string(),
+                            });
+                        }
+                        if o.status.success() && is_client_only_file(&folder, &filename) {
+                            force_side_client(&base, &relative_file_path).await;
+                            let _ = tx_clone.send(ServerEvent::PackwizLog {
+                                id: id.clone(),
+                                line: "ℹ️ Marcado como 'solo cliente': no se copiará a este servidor al sincronizar.".into(),
                             });
                         }
                     }
@@ -329,8 +347,7 @@ pub(crate) async fn publish(
             let dest_dir = root_clone.join(&id);
             let pack_dir = dest_dir.join("packwiz");
             let database_dir = root_clone.join("lumineria_database");
-            let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-                .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+            let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
 
             let _ = tx_clone.send(ServerEvent::PackwizLog {
                 id: id.clone(),
@@ -707,16 +724,22 @@ pub(crate) async fn sync_to_server(
     tokio::spawn(async move {
         let dest_dir = root_clone.join(&id);
         let pack_dir = dest_dir.join("packwiz");
-        let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-            .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+        let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
 
         let _ = tx_clone.send(ServerEvent::PackwizLog {
             id: id.clone(),
-            line: "> Sincronizando mods/plugins solo con este servidor (sin publicar a clientes)...".into(),
+            line:
+                "> Sincronizando mods/plugins solo con este servidor (sin publicar a clientes)..."
+                    .into(),
         });
 
-        if let Err(e) = ensure_packwiz_initialized(&dest_dir, &pack_dir, &packwiz_bin, &id, &tx_clone).await {
-            let _ = tx_clone.send(ServerEvent::PackwizLog { id: id.clone(), line: format!("❌ {}", e) });
+        if let Err(e) =
+            ensure_packwiz_initialized(&dest_dir, &pack_dir, &packwiz_bin, &id, &tx_clone).await
+        {
+            let _ = tx_clone.send(ServerEvent::PackwizLog {
+                id: id.clone(),
+                line: format!("❌ {}", e),
+            });
             return;
         }
 
@@ -728,7 +751,10 @@ pub(crate) async fn sync_to_server(
         {
             let log = String::from_utf8_lossy(&o.stdout);
             if !log.is_empty() {
-                let _ = tx_clone.send(ServerEvent::PackwizLog { id: id.clone(), line: log.to_string() });
+                let _ = tx_clone.send(ServerEvent::PackwizLog {
+                    id: id.clone(),
+                    line: log.to_string(),
+                });
             }
         }
 
@@ -746,4 +772,56 @@ pub(crate) async fn sync_to_server(
             }
         }
     });
+}
+
+const CLIENT_ONLY_FILENAMES: &[&str] = &[
+    "options.txt",
+    "optionsof.txt",
+    "optionsshaders.txt",
+    "servers.dat",
+    "servers.dat_old",
+    "usercache.json",
+    "usernamecache.json",
+    "hotbar.nbt",
+    "realms_persistence.json",
+];
+
+fn is_client_only_category(folder: &str) -> bool {
+    let top = folder.split('/').next().unwrap_or(folder).to_lowercase();
+    matches!(top.as_str(), "resourcepacks" | "shaderpacks")
+}
+
+fn is_client_only_file(folder: &str, filename: &str) -> bool {
+    if is_client_only_category(folder) {
+        return true;
+    }
+    let name_lower = filename.to_lowercase();
+    CLIENT_ONLY_FILENAMES.contains(&name_lower.as_str())
+}
+
+async fn force_side_client(pack_base: &std::path::Path, relative_file_path: &str) {
+    let toml_path = pack_base.join(std::path::Path::new(relative_file_path).with_extension("toml"));
+
+    let Ok(content) = tokio::fs::read_to_string(&toml_path).await else {
+        return;
+    };
+
+    let mut found = false;
+    let mut new_lines: Vec<String> = content
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("side") {
+                found = true;
+                "side = \"client\"".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+
+    if !found {
+        new_lines.push("side = \"client\"".to_string());
+    }
+
+    let _ = tokio::fs::write(&toml_path, new_lines.join("\n") + "\n").await;
 }

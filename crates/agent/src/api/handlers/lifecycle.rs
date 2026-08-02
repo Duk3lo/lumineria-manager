@@ -1,7 +1,7 @@
 use super::super::state::{with_busy_guard, AppState};
 use super::super::utils::read_env_value;
 use crate::docker::podman;
-use crate::installer::{config, installer};
+use crate::installer::{config, installer, plugin_downloader};
 use anyhow::Result;
 use protocol::{ServerConfigParams, ServerEvent};
 use std::collections::HashMap;
@@ -19,12 +19,15 @@ pub(crate) async fn create_server(
 ) {
     let tx_clone = tx.clone();
     let root_clone = state.root.clone();
+    let busy_clone = state.busy.clone();
+    let tx_for_guard = tx.clone();
     tokio::spawn(async move {
+        super::super::state::with_busy_guard(busy_clone, "install".to_string(), &tx_for_guard, async move {
         let dest_dir = root_clone.join(&id);
         if dest_dir.exists() {
             let _ = tx_clone.send(ServerEvent::Error {
                 message: format!(
-                    "❌ Ya existe un servidor con el id '{}'. Elege otro nombre.",
+                    "❌ Ya existe un servidor con el id '{}'. Elige otro nombre.",
                     id
                 ),
             });
@@ -32,13 +35,12 @@ pub(crate) async fn create_server(
         }
 
         let port_taken = crate::docker::discovery::is_port_registered(&root_clone, cfg.port)
-            .unwrap_or(false)
-            || !crate::installer::config::is_port_free(cfg.port);
+            .unwrap_or(false);
 
         if port_taken {
             let _ = tx_clone.send(ServerEvent::Error {
                 message: format!(
-                    "❌ El puerto {} ya está en uso por otro servidor (esté corriendo o no). Elege otro.",
+                    "❌ El puerto {} ya está en uso por otro servidor (esté corriendo o no). Elige otro.",
                     cfg.port
                 ),
             });
@@ -57,19 +59,17 @@ pub(crate) async fn create_server(
             step: "Iniciando instalación".into(),
             percentage: 5,
         });
-        let rcon_creds = config::rcon_credentials_for(&cfg);
-        if config::write_server_env(&dest_dir, &cfg, &rcon_creds)
-            .await
-            .is_err()
-            || config::write_server_properties(&dest_dir, &cfg, &rcon_creds)
-                .await
-                .is_err()
+
+        // 👇 AQUI ESTABA EL ERROR: Ya NO pasamos rcon_creds
+        if config::write_server_env(&dest_dir, &cfg).await.is_err()
+            || config::write_server_properties(&dest_dir, &cfg).await.is_err()
         {
             let _ = tx_clone.send(ServerEvent::Error {
                 message: "Error al escribir configuraciones locales.".into(),
             });
             return;
         }
+        
         let _ = tokio::fs::write(dest_dir.join("eula.txt"), "eula=true\n").await;
         let image = podman::java_image_for(&cfg.server_type, &cfg.mc_version);
         let result = match cfg.server_type.as_str() {
@@ -104,7 +104,6 @@ pub(crate) async fn create_server(
                 let loader = cfg.loader_version.clone().unwrap_or_default();
                 let url = format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{0}/neoforge-{0}-installer.jar", loader);
                 installer::install_mod_installer(
-                    &client,
                     &url,
                     &format!("neoforge-{}-installer.jar", loader),
                     &dest_dir,
@@ -120,7 +119,6 @@ pub(crate) async fn create_server(
                 let loader = cfg.loader_version.clone().unwrap_or_default();
                 let url = format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{0}/forge-{0}-installer.jar", loader);
                 installer::install_mod_installer(
-                    &client,
                     &url,
                     &format!("forge-{}-installer.jar", loader),
                     &dest_dir,
@@ -141,6 +139,11 @@ pub(crate) async fn create_server(
             });
             return;
         }
+
+        if plugin_downloader::uses_direct_plugins(&cfg.server_type) {
+            let _ = plugin_downloader::sync_plugins(&cfg.server_type, &dest_dir, &id, &tx_clone).await;
+        }
+        
         let _ = tx_clone.send(ServerEvent::InstallProgress {
             id: id.clone(),
             step: "Creando contenedor".into(),
@@ -160,6 +163,7 @@ pub(crate) async fn create_server(
                 });
             }
         }
+        }).await;
     });
 }
 
@@ -488,14 +492,10 @@ async fn update_server(
     let max_ram = read_env_value(&env_data, "MAX_RAM").unwrap_or_else(|| "4G".into());
 
     let pack_dir = dest_dir.join("packwiz");
-    let packwiz_bin = crate::system::deps::find_in_path("packwiz")
-        .unwrap_or_else(|| std::path::PathBuf::from("packwiz"));
+    let packwiz_bin = crate::system::deps::resolve_packwiz_bin();
 
-    // 👇 UN SOLO client, usado para todo (chequeo de Velocity incluido)
     let client = reqwest::Client::new();
 
-    // Excepción de Velocity: siempre va a la última versión disponible,
-    // ignorando MC_VERSION guardado.
     if server_type == "velocity" && update_engine {
         match installer::latest_velocity_version(&client).await {
             Ok(latest) => {
@@ -703,7 +703,6 @@ async fn update_server(
                     new_build_id = Some(loader.clone());
                     let url = format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{0}/neoforge-{0}-installer.jar", loader);
                     installer::install_mod_installer(
-                        &client,
                         &url,
                         &format!("neoforge-{}-installer.jar", loader),
                         &dest_dir,
@@ -729,7 +728,6 @@ async fn update_server(
                     new_build_id = Some(loader.clone());
                     let url = format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{0}/forge-{0}-installer.jar", loader);
                     installer::install_mod_installer(
-                        &client,
                         &url,
                         &format!("forge-{}-installer.jar", loader),
                         &dest_dir,

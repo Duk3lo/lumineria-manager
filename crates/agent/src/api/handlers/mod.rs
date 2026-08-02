@@ -3,6 +3,8 @@ mod files;
 mod lifecycle;
 mod packwiz;
 mod servers;
+mod plugins;
+mod icon;
 
 use super::state::AppState;
 use protocol::{ClientRequest, ServerEvent};
@@ -18,9 +20,9 @@ pub(crate) async fn handle_request(
 ) {
     match request {
         ClientRequest::ListServers => servers::list_servers(state, tx).await,
-        ClientRequest::StartServer { id } => servers::start_server(tx, id).await,
+        ClientRequest::StartServer { id } => servers::start_server(state, tx, id).await,
         ClientRequest::StopServer { id } => servers::stop_server(tx, id).await,
-        ClientRequest::RestartServer { id } => servers::restart_server(tx, id).await,
+        ClientRequest::RestartServer { id } => servers::restart_server(state, tx, id).await,
         ClientRequest::SyncMods { id } => servers::sync_mods(tx, id).await,
         ClientRequest::StartStack => servers::start_stack(state, tx).await,
         ClientRequest::StopStack => servers::stop_stack(state, tx).await,
@@ -35,7 +37,9 @@ pub(crate) async fn handle_request(
         ClientRequest::CreateServer { id, config } => {
             lifecycle::create_server(state, tx, id, config).await
         }
-        ClientRequest::AutoUpdateServer { id } => lifecycle::auto_update_server(state, tx, id).await,
+        ClientRequest::AutoUpdateServer { id } => {
+            lifecycle::auto_update_server(state, tx, id).await
+        }
         ClientRequest::RecreateContainer { id } => {
             lifecycle::recreate_container(state, tx, id).await
         }
@@ -97,9 +101,24 @@ pub(crate) async fn handle_request(
         ClientRequest::DeleteFile { id, path, scope } => {
             files::delete_file(state, tx, id, path, scope).await
         }
+
+        ClientRequest::ListVelocityPlugins { id } => plugins::list_plugins(state, tx, id).await,
+        ClientRequest::AddVelocityPlugin { id, source, value } => {
+            plugins::add_plugin(state, tx, id, source, value).await
+        }
+        ClientRequest::RemoveVelocityPlugin { id, source, value } => {
+            plugins::remove_plugin(state, tx, id, source, value).await
+        }
+        ClientRequest::SetVelocityMcVersionHint { id, mc_version } => {
+            plugins::set_mc_version_hint(state, tx, id, mc_version).await
+        }
+
         ClientRequest::CreateDirectory { id, path, scope } => {
             files::create_directory(state, tx, id, path, scope).await
         }
+        ClientRequest::SyncVelocityPlugins { id } => plugins::sync_plugins_now(state, tx, id).await,
+        ClientRequest::SetMotd { id, motd } => servers::set_motd(state, tx, id, motd).await,
+        ClientRequest::UploadServerIcon { id, data_base64 } => icon::upload_server_icon(state, tx, id, data_base64).await,
         ClientRequest::SyncPackToServer { id } => packwiz::sync_to_server(state, tx, id).await,
     }
 }
